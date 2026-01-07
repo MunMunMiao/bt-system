@@ -1,0 +1,8 @@
+.DS_Store
+.idea/
+.gocache/
+e2e/
+testdata/
+data-test/
+*.log
+bt-system

@@ -1,0 +1,286 @@
+openapi: 3.0.3
+info:
+  title: bt-system API
+  version: 0.2.0
+servers:
+  - url: /v1
+paths:
+  /search:
+    post:
+      summary: Search torrents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+      responses:
+        '200':
+          description: Search results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+  /admin/torrents:
+    post:
+      summary: Upload torrent file
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [torrent]
+              properties:
+                torrent:
+                  type: string
+                  format: binary
+                meta:
+                  type: string
+                  description: JSON string {"description": "..."}
+      responses:
+        '200':
+          description: Uploaded torrent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Torrent'
+  /admin/magnets:
+    post:
+      summary: Import magnet link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [magnet]
+              properties:
+                magnet:
+                  type: string
+      responses:
+        '200':
+          description: Accepted magnet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  infohash:
+                    type: string
+                  status:
+                    type: string
+  /agent/register:
+    post:
+      summary: Register agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentRegisterRequest'
+      responses:
+        '200':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentRegisterResponse'
+  /agent/report:
+    post:
+      summary: Report infohash discovery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [infohash]
+              properties:
+                infohash:
+                  type: string
+      responses:
+        '200':
+          description: Report result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fetch_metadata:
+                    type: boolean
+  /agent/metadata:
+    post:
+      summary: Upload fetched metadata
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [infohash, raw_file]
+              properties:
+                infohash:
+                  type: string
+                raw_file:
+                  type: string
+                  description: base64 encoded .torrent
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+  /agent/heartbeat:
+    post:
+      summary: Agent heartbeat and task fetch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentHeartbeatRequest'
+      responses:
+        '200':
+          description: Tasks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentHeartbeatResponse'
+  /agent/task/result:
+    post:
+      summary: Report task result
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentTaskResult'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+components:
+  schemas:
+    Torrent:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        infohash_hex:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        total_size:
+          type: integer
+          format: int64
+        file_count:
+          type: integer
+        status:
+          type: string
+        similarity:
+          type: number
+          format: float
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SearchRequest:
+      type: object
+      properties:
+        query:
+          type: string
+        mode:
+          type: string
+          enum: [fts, fts_only, vector, ai, hybrid]
+        page:
+          type: integer
+        page_size:
+          type: integer
+    SearchResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Torrent'
+    AgentRegisterRequest:
+      type: object
+      required: [device_id, name, token]
+      properties:
+        device_id:
+          type: string
+        name:
+          type: string
+        token:
+          type: string
+        region:
+          type: string
+        host_info:
+          type: object
+    AgentRegisterResponse:
+      type: object
+      properties:
+        agent_id:
+          type: string
+          format: uuid
+        session_key:
+          type: string
+        bootstrap_nodes:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+    AgentHeartbeatRequest:
+      type: object
+      properties:
+        metrics:
+          type: object
+    AgentHeartbeatResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentTask'
+    AgentTask:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+        payload:
+          type: object
+    AgentTaskResult:
+      type: object
+      required: [task_id, status]
+      properties:
+        task_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [completed, failed]
+        error_message:
+          type: string
