@@ -1,0 +1,121 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: bt_index
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "16001:5432"
+    volumes:
+      - pg_data_observe:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+      - ./migrations/005_align_a_md.sql:/docker-entrypoint-initdb.d/005_align_a_md.sql:ro
+    restart: unless-stopped
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js"]
+    ports:
+      - "16002:4222"
+      - "16003:8222"
+    restart: unless-stopped
+
+  api:
+    build: .
+    image: bt-system:local
+    command: ["server"]
+    environment:
+      DATABASE_URL: postgres://postgres:secret@postgres:5432/bt_index?sslmode=disable
+      NATS_URL: nats://nats:4222
+      BT_AGENT_REGISTRATION_TOKEN: changeme
+      HTTP_ADDR: ":16000"
+      LOG_LEVEL: info
+    ports:
+      - "16000:16000"
+    depends_on:
+      - postgres
+      - nats
+    restart: unless-stopped
+
+  worker-1:
+    image: bt-system:local
+    command: ["worker", "--mode", "all"]
+    environment:
+      DATABASE_URL: postgres://postgres:secret@postgres:5432/bt_index?sslmode=disable
+      NATS_URL: nats://nats:4222
+      LOG_LEVEL: info
+    depends_on:
+      - postgres
+      - nats
+    restart: unless-stopped
+
+  worker-2:
+    image: bt-system:local
+    command: ["worker", "--mode", "all"]
+    environment:
+      DATABASE_URL: postgres://postgres:secret@postgres:5432/bt_index?sslmode=disable
+      NATS_URL: nats://nats:4222
+      LOG_LEVEL: info
+    depends_on:
+      - postgres
+      - nats
+    restart: unless-stopped
+
+  worker-3:
+    image: bt-system:local
+    command: ["worker", "--mode", "all"]
+    environment:
+      DATABASE_URL: postgres://postgres:secret@postgres:5432/bt_index?sslmode=disable
+      NATS_URL: nats://nats:4222
+      LOG_LEVEL: info
+    depends_on:
+      - postgres
+      - nats
+    restart: unless-stopped
+
+  agent-cache-init:
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir -p /data && chown -R 65532:65532 /data"]
+    volumes:
+      - agent_db:/data
+    restart: "no"
+
+  agent:
+    image: bt-system:local
+    command:
+      - agent
+      - --host
+      - http://api:16000
+      - --key
+      - changeme
+      - --name
+      - observer-1
+      - --heartbeat
+      - 10s
+      - --dht-addr
+      - 0.0.0.0:16010
+      - --public-ip
+      - 120.79.83.185
+    environment:
+      LOG_LEVEL: debug
+      BT_AGENT_DHT_CACHE_PATH: /var/lib/bt-agent/db/dht.cache
+      BT_AGENT_DHT_EXTRA_ADDRS: 0.0.0.0:16008,0.0.0.0:16009
+      BT_AGENT_BT_LISTEN_ADDR: :16007,:16006
+    ports:
+      - "16006:16006"
+      - "16006:16006/udp"
+      - "16007:16007"
+      - "16007:16007/udp"
+      - "16008:16008/udp"
+      - "16009:16009/udp"
+      - "16010:16010/udp"
+    depends_on:
+      - api
+      - agent-cache-init
+    volumes:
+      - agent_db:/var/lib/bt-agent/db
+    restart: unless-stopped
+
+volumes:
+  pg_data_observe:
+  agent_db:

@@ -1,0 +1,121 @@
+name: manual-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tag for artifacts and Docker image (leave empty to use run number)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  APP_NAME: bt-system
+  GO_BUILD_TAGS: netgo,osusergo
+
+jobs:
+  build-binaries:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version != '' && inputs.version || format('run-{0}', github.run_number) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+          - goos: darwin
+            goarch: arm64
+            ext: ''
+          - goos: linux
+            goarch: amd64
+            ext: ''
+          - goos: linux
+            goarch: arm64
+            ext: ''
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUT_DIR="dist/${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p "$OUT_DIR"
+
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
+            go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags "-s -w" \
+            -o "$OUT_DIR/${APP_NAME}${{ matrix.ext }}" ./cmd/bt-system
+
+          PACKAGE_BASE="${APP_NAME}-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd "$OUT_DIR" && zip -q "../${PACKAGE_BASE}.zip" "${APP_NAME}${{ matrix.ext }}")
+            PACKAGE_PATH="dist/${PACKAGE_BASE}.zip"
+          else
+            tar -C "$OUT_DIR" -czf "dist/${PACKAGE_BASE}.tar.gz" "${APP_NAME}${{ matrix.ext }}"
+            PACKAGE_PATH="dist/${PACKAGE_BASE}.tar.gz"
+          fi
+
+          echo "artifact_name=${PACKAGE_BASE}" >> "$GITHUB_OUTPUT"
+          echo "package_path=${PACKAGE_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.package_path }}
+
+  docker-image:
+    runs-on: ubuntu-latest
+    needs: build-binaries
+    env:
+      VERSION: ${{ inputs.version != '' && inputs.version || format('run-{0}', github.run_number) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ env.VERSION }}
+            type=sha,format=short
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
