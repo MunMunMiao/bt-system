@@ -60,7 +60,10 @@ func (u *AgentUsecase) Register(ctx context.Context, input AgentRegisterInput) (
 	if u.Repo == nil {
 		return nil, errors.New("agent repository not configured")
 	}
-	if u.RegistrationToken != "" && input.Token != u.RegistrationToken {
+	if strings.TrimSpace(u.RegistrationToken) == "" {
+		return nil, errors.New("registration token required")
+	}
+	if input.Token != u.RegistrationToken {
 		return nil, errors.New("invalid registration token")
 	}
 	if strings.TrimSpace(input.DeviceID) == "" {
@@ -109,39 +112,44 @@ func (u *AgentUsecase) Report(ctx context.Context, sessionKey string, infohashHe
 	if sessionKey == "" {
 		return false, errors.New("missing session key")
 	}
-	if infohashHex == "" {
-		return false, errors.New("missing infohash")
+	infohashHex, infohashBytes, err := normalizeInfohashHex(infohashHex)
+	if err != nil {
+		return false, err
 	}
 	agent, err := u.Repo.GetAgentBySession(ctx, sessionKey)
 	if err != nil {
 		return false, err
 	}
-	_ = u.Repo.UpdateAgentHeartbeat(ctx, agent.ID)
+	if err := u.Repo.UpdateAgentHeartbeat(ctx, agent.ID); err != nil {
+		return false, err
+	}
 	if u.Queue != nil {
-		_ = u.Queue.EnsureStream(ctx)
-		_ = u.Queue.PublishIngest(ctx, queue.IngestTask{
+		if err := u.Queue.EnsureStream(ctx); err != nil {
+			return false, err
+		}
+		if err := u.Queue.PublishIngest(ctx, queue.IngestTask{
 			Type:        "magnet_ingest",
 			InfoHash:    infohashHex,
 			Source:      "agent_report",
 			RequestedAt: time.Now().UTC().Format(time.RFC3339),
-		})
-	} else {
-		if infohashBytes, err := hex.DecodeString(infohashHex); err == nil {
-			_, _, _ = u.Repo.EnsureTorrentPending(ctx, infohashBytes, infohashHex, nil)
+		}); err != nil {
+			return false, err
 		}
-		pending, _ := u.Repo.HasPendingMetadataTask(ctx, infohashHex)
-		if !pending {
-			payload, _ := json.Marshal(map[string]string{"infohash": infohashHex})
-			_ = u.Repo.CreateAgentTask(ctx, &model.AgentTask{Type: "fetch_metadata", Payload: payload, Status: "pending"})
+	} else {
+		if _, _, err := u.Repo.EnsureTorrentPending(ctx, infohashBytes, infohashHex, nil); err != nil {
+			return false, err
+		}
+		if _, err := u.Repo.EnsureMetadataTask(ctx, infohashHex, nil); err != nil {
+			return false, err
 		}
 	}
 	fetchMetadata := true
-	if infohashBytes, err := hex.DecodeString(infohashHex); err == nil {
-		if existing, err := u.Repo.GetTorrentByInfohash(ctx, infohashBytes); err == nil {
-			if existing.Status == "ready" && len(existing.RawFile) > 0 {
-				fetchMetadata = false
-			}
+	if existing, err := u.Repo.GetTorrentByInfohash(ctx, infohashBytes); err == nil {
+		if existing.Status == "ready" && len(existing.RawFile) > 0 {
+			fetchMetadata = false
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
 	}
 	return fetchMetadata, nil
 }
@@ -153,8 +161,9 @@ func (u *AgentUsecase) Metadata(ctx context.Context, sessionKey string, infohash
 	if sessionKey == "" {
 		return errors.New("missing session key")
 	}
-	if infohashHex == "" {
-		return errors.New("missing infohash")
+	infohashHex, _, err := normalizeInfohashHex(infohashHex)
+	if err != nil {
+		return err
 	}
 	if len(rawFile) == 0 {
 		return errors.New("missing raw_file")
@@ -163,12 +172,14 @@ func (u *AgentUsecase) Metadata(ctx context.Context, sessionKey string, infohash
 	if err != nil {
 		return err
 	}
-	_ = u.Repo.UpdateAgentHeartbeat(ctx, agent.ID)
+	if err := u.Repo.UpdateAgentHeartbeat(ctx, agent.ID); err != nil {
+		return err
+	}
 	parsed, err := torrent.Parse(rawFile)
 	if err != nil {
 		return err
 	}
-	if parsed.InfoHashHex != strings.ToLower(infohashHex) {
+	if parsed.InfoHashHex != infohashHex {
 		return errors.New("infohash mismatch")
 	}
 	updated, err := u.Repo.UpdateTorrentRawFileByInfohash(ctx, parsed.InfoHash[:], rawFile)
@@ -179,19 +190,15 @@ func (u *AgentUsecase) Metadata(ctx context.Context, sessionKey string, infohash
 				return createErr
 			}
 			updated = created
-			_ = u.Repo.UpdateTorrentRawFile(ctx, updated.ID, rawFile)
+			if err := u.Repo.UpdateTorrentRawFile(ctx, updated.ID, rawFile); err != nil {
+				return err
+			}
 		} else {
 			return err
 		}
 	}
-	_ = u.Repo.UpdateTorrentStats(ctx, updated.ID, parsed.Name, parsed.TotalSize, len(parsed.Files), "pending")
-	if u.Queue != nil {
-		_ = u.Queue.EnsureStream(ctx)
-		_ = u.Queue.PublishIndex(ctx, queue.IndexTask{
-			Type:      "index_torrent",
-			TorrentID: updated.ID.String(),
-			Attempt:   1,
-		})
+	if err := ApplyTorrentMetadata(ctx, u.Repo, u.Queue, updated.ID, rawFile); err != nil {
+		return err
 	}
 	return nil
 }
@@ -227,18 +234,42 @@ func (u *AgentUsecase) TaskResult(ctx context.Context, sessionKey string, taskID
 	if taskID == uuid.Nil {
 		return errors.New("missing task_id")
 	}
-	_, err := u.Repo.GetAgentBySession(ctx, sessionKey)
+	agent, err := u.Repo.GetAgentBySession(ctx, sessionKey)
 	if err != nil {
 		return err
 	}
+	status = strings.ToLower(strings.TrimSpace(status))
 	switch status {
 	case "completed":
-		return u.Repo.CompleteAgentTask(ctx, taskID)
+		err := u.Repo.CompleteAgentTaskForAgent(ctx, agent.ID, taskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("task not assigned to agent")
+		}
+		return err
 	case "failed":
-		return u.Repo.FailAgentTask(ctx, taskID, strings.TrimSpace(errMsg))
+		err := u.Repo.FailAgentTaskForAgent(ctx, agent.ID, taskID, strings.TrimSpace(errMsg))
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("task not assigned to agent")
+		}
+		return err
 	default:
 		return errors.New("invalid status")
 	}
+}
+
+func normalizeInfohashHex(infohashHex string) (string, []byte, error) {
+	infohashHex = strings.ToLower(strings.TrimSpace(infohashHex))
+	if infohashHex == "" {
+		return "", nil, errors.New("missing infohash")
+	}
+	if len(infohashHex) != 40 {
+		return "", nil, errors.New("invalid infohash")
+	}
+	bytes, err := hex.DecodeString(infohashHex)
+	if err != nil {
+		return "", nil, errors.New("invalid infohash")
+	}
+	return infohashHex, bytes, nil
 }
 
 func randomToken(n int) (string, error) {

@@ -21,6 +21,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SearchResponse'
+  /torrents/{id}:
+    get:
+      summary: Get torrent detail
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Torrent detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TorrentDetail'
   /admin/torrents:
     post:
       summary: Upload torrent file
@@ -184,6 +201,8 @@ components:
           type: string
         description:
           type: string
+        comment:
+          type: string
         total_size:
           type: integer
           format: int64
@@ -200,6 +219,23 @@ components:
         updated_at:
           type: string
           format: date-time
+    TorrentDetail:
+      allOf:
+        - $ref: '#/components/schemas/Torrent'
+        - type: object
+          properties:
+            files:
+              type: array
+              items:
+                $ref: '#/components/schemas/TorrentFile'
+    TorrentFile:
+      type: object
+      properties:
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
     SearchRequest:
       type: object
       properties:
@@ -208,6 +244,7 @@ components:
         mode:
           type: string
           enum: [fts, fts_only, vector, ai, hybrid]
+          description: ai rewrites the query with an LLM before search
         page:
           type: integer
         page_size:

@@ -6,14 +6,14 @@ services:
       POSTGRES_DB: bt_index
       POSTGRES_PASSWORD: secret
     ports:
-      - "5433:5432"
+      - "16001:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
   nats:
     image: nats:2.10-alpine
     command: ["-js"]
     ports:
-      - "14222:4222"
-      - "18222:8222"
+      - "16002:4222"
+      - "16003:8222"
 volumes:
   pg_data:

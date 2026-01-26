@@ -6,19 +6,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
-
-	"bt-system/internal/config"
 	"bt-system/internal/model"
 	"bt-system/internal/repository"
 	"bt-system/internal/usecase"
+	"github.com/google/uuid"
+	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 )
+
+const defaultMaxUploadBytes int64 = 10 * 1024 * 1024
 
 type Server struct {
 	Echo           *echo.Echo
@@ -29,12 +30,12 @@ type Server struct {
 	MaxUploadBytes int64
 }
 
-func NewServer(cfg config.Config, repo *repository.Repository, ingest *usecase.IngestUsecase, agent *usecase.AgentUsecase, search *usecase.SearchUsecase) *Server {
+func NewServer(repo *repository.Repository, ingest *usecase.IngestUsecase, agent *usecase.AgentUsecase, search *usecase.SearchUsecase) *Server {
 	e := echo.New()
 	e.HideBanner = true
 	e.Use(middleware.Recover())
 	e.Use(middleware.Logger())
-	e.Use(middleware.BodyLimit(fmt.Sprintf("%d", cfg.MaxUploadBytes)))
+	e.Use(middleware.BodyLimit(fmt.Sprintf("%d", defaultMaxUploadBytes)))
 
 	s := &Server{
 		Echo:           e,
@@ -42,7 +43,7 @@ func NewServer(cfg config.Config, repo *repository.Repository, ingest *usecase.I
 		Ingest:         ingest,
 		Agent:          agent,
 		Search:         search,
-		MaxUploadBytes: cfg.MaxUploadBytes,
+		MaxUploadBytes: defaultMaxUploadBytes,
 	}
 	s.registerRoutes()
 	return s
@@ -51,6 +52,7 @@ func NewServer(cfg config.Config, repo *repository.Repository, ingest *usecase.I
 func (s *Server) registerRoutes() {
 	v1 := s.Echo.Group("/v1")
 	v1.POST("/search", s.search)
+	v1.GET("/torrents/:id", s.getTorrent)
 
 	admin := v1.Group("/admin")
 	admin.POST("/torrents", s.uploadTorrent)
@@ -81,6 +83,46 @@ func (s *Server) search(c echo.Context) error {
 		response = append(response, buildTorrentResponse(item.Torrent, item.Similarity))
 	}
 	return c.JSON(http.StatusOK, map[string]any{"items": response})
+}
+
+func (s *Server) getTorrent(c echo.Context) error {
+	if s.Repo == nil {
+		return c.JSON(http.StatusInternalServerError, errorResponse(errMissingDeps("repository")))
+	}
+	rawID := strings.TrimSpace(c.Param("id"))
+	if rawID == "" {
+		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("id is required")))
+	}
+	id, err := uuid.Parse(rawID)
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, errorResponse(err))
+	}
+	torrentRow, err := s.Repo.GetTorrent(c.Request().Context(), id)
+	if err != nil {
+		return c.JSON(http.StatusNotFound, errorResponse(err))
+	}
+	files, err := s.Repo.ListFiles(c.Request().Context(), id)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, errorResponse(err))
+	}
+	fileItems := make([]torrentFileItem, 0, len(files))
+	for _, f := range files {
+		fileItems = append(fileItems, torrentFileItem{Path: f.Path, Size: f.Size})
+	}
+	resp := torrentDetailResponse{
+		ID:          torrentRow.ID.String(),
+		InfoHashHex: hex.EncodeToString(torrentRow.InfoHash),
+		Name:        torrentRow.Name,
+		Description: torrentRow.Description,
+		Comment:     torrentRow.Comment,
+		TotalSize:   torrentRow.TotalSize,
+		FileCount:   torrentRow.FileCount,
+		Status:      torrentRow.Status,
+		Files:       fileItems,
+		CreatedAt:   torrentRow.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:   torrentRow.UpdatedAt.Format(time.RFC3339),
+	}
+	return c.JSON(http.StatusOK, resp)
 }
 
 func (s *Server) uploadTorrent(c echo.Context) error {
@@ -160,6 +202,7 @@ func (s *Server) agentRegister(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusUnauthorized, errorResponse(err))
 	}
+	slog.Info("agent register", "agent_id", result.Agent.ID.String(), "name", result.Agent.Name, "region", result.Agent.Region)
 	return c.JSON(http.StatusOK, map[string]any{
 		"agent_id":        result.Agent.ID.String(),
 		"session_key":     result.Agent.SessionKey,
@@ -176,20 +219,23 @@ func (s *Server) agentReport(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
-	if strings.TrimSpace(req.InfoHash) == "" {
-		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("infohash is required")))
-	}
-	if _, err := hex.DecodeString(strings.TrimSpace(req.InfoHash)); err != nil {
-		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("invalid infohash")))
+	infohash, err := validateInfohashHex(req.InfoHash)
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
 	session := c.Request().Header.Get("X-Agent-Session")
 	if session == "" {
 		session = extractBearer(c.Request().Header.Get("Authorization"))
 	}
-	fetchMetadata, err := s.Agent.Report(c.Request().Context(), session, strings.TrimSpace(req.InfoHash))
+	sessionTag := session
+	if len(sessionTag) > 8 {
+		sessionTag = sessionTag[:8]
+	}
+	fetchMetadata, err := s.Agent.Report(c.Request().Context(), session, infohash)
 	if err != nil {
 		return c.JSON(http.StatusUnauthorized, errorResponse(err))
 	}
+	slog.Info("agent report", "infohash", infohash, "fetch_metadata", fetchMetadata, "session", sessionTag)
 	return c.JSON(http.StatusOK, map[string]any{"fetch_metadata": fetchMetadata})
 }
 
@@ -201,11 +247,12 @@ func (s *Server) agentMetadata(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
-	if strings.TrimSpace(req.InfoHash) == "" || strings.TrimSpace(req.RawFile) == "" {
-		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("infohash and raw_file are required")))
+	if strings.TrimSpace(req.RawFile) == "" {
+		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("raw_file is required")))
 	}
-	if _, err := hex.DecodeString(strings.TrimSpace(req.InfoHash)); err != nil {
-		return c.JSON(http.StatusBadRequest, errorResponse(fmt.Errorf("invalid infohash")))
+	infohash, err := validateInfohashHex(req.InfoHash)
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.RawFile))
 	if err != nil {
@@ -215,9 +262,14 @@ func (s *Server) agentMetadata(c echo.Context) error {
 	if session == "" {
 		session = extractBearer(c.Request().Header.Get("Authorization"))
 	}
-	if err := s.Agent.Metadata(c.Request().Context(), session, strings.TrimSpace(req.InfoHash), raw); err != nil {
+	sessionTag := session
+	if len(sessionTag) > 8 {
+		sessionTag = sessionTag[:8]
+	}
+	if err := s.Agent.Metadata(c.Request().Context(), session, infohash, raw); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
+	slog.Info("agent metadata", "infohash", infohash, "raw_size", len(raw), "session", sessionTag)
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -237,6 +289,20 @@ func (s *Server) agentHeartbeat(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusUnauthorized, errorResponse(err))
 	}
+	sessionTag := session
+	if len(sessionTag) > 8 {
+		sessionTag = sessionTag[:8]
+	}
+	var dhtNodes any
+	var snifferStatus any
+	if len(req.Metrics) > 0 && json.Valid(req.Metrics) {
+		var metrics map[string]any
+		if err := json.Unmarshal(req.Metrics, &metrics); err == nil {
+			dhtNodes = metrics["dht_nodes"]
+			snifferStatus = metrics["sniffer_status"]
+		}
+	}
+	slog.Info("agent heartbeat", "session", sessionTag, "tasks", len(tasks), "dht_nodes", dhtNodes, "sniffer_status", snifferStatus)
 	response := make([]taskResponse, 0, len(tasks))
 	for _, task := range tasks {
 		response = append(response, taskResponse{
@@ -267,6 +333,11 @@ func (s *Server) agentTaskResult(c echo.Context) error {
 	if err := s.Agent.TaskResult(c.Request().Context(), session, taskID, strings.TrimSpace(req.Status), req.ErrorMessage); err != nil {
 		return c.JSON(http.StatusBadRequest, errorResponse(err))
 	}
+	sessionTag := session
+	if len(sessionTag) > 8 {
+		sessionTag = sessionTag[:8]
+	}
+	slog.Info("agent task result", "task_id", taskID.String(), "status", strings.TrimSpace(req.Status), "session", sessionTag)
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -276,6 +347,7 @@ func buildTorrentResponse(t model.Torrent, similarity *float32) torrentResponse 
 		InfoHashHex: hex.EncodeToString(t.InfoHash),
 		Name:        t.Name,
 		Description: t.Description,
+		Comment:     t.Comment,
 		TotalSize:   t.TotalSize,
 		FileCount:   t.FileCount,
 		Status:      t.Status,

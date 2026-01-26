@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -31,6 +32,7 @@ func (u *IndexerUsecase) Index(ctx context.Context, torrentID uuid.UUID) error {
 		return err
 	}
 	files := make([]model.TorrentFile, 0, len(parsed.Files))
+	filesMeta := make([]model.FileMeta, 0, len(parsed.Files))
 	for i, f := range parsed.Files {
 		files = append(files, model.TorrentFile{
 			TorrentID: torrentID,
@@ -38,9 +40,12 @@ func (u *IndexerUsecase) Index(ctx context.Context, torrentID uuid.UUID) error {
 			Path:      f.Path,
 			Size:      f.Size,
 		})
+		if strings.TrimSpace(f.Path) != "" {
+			filesMeta = append(filesMeta, model.FileMeta{Path: f.Path, Size: f.Size})
+		}
 	}
 	if err := u.Repo.ReplaceFiles(ctx, torrentID, files); err != nil {
 		return err
 	}
-	return u.Repo.UpdateTorrentStats(ctx, torrentID, parsed.Name, parsed.TotalSize, len(parsed.Files), "ready")
+	return u.Repo.UpdateTorrentMeta(ctx, torrentID, parsed.Name, parsed.TotalSize, len(parsed.Files), "ready", parsed.Comment, filesMeta)
 }

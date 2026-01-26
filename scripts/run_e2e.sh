@@ -3,21 +3,25 @@ set -u
 set -o pipefail
 
 E2E_HOST_MODE="${E2E_HOST_MODE:-0}"
-if [[ "$E2E_HOST_MODE" == "1" ]]; then
-  DEFAULT_BASE_URL="http://127.0.0.1:19080/v1"
-  DEFAULT_DB_URL="postgres://postgres:secret@127.0.0.1:5433/bt_index?sslmode=disable"
-  DEFAULT_NATS_URL="nats://127.0.0.1:14222"
-  DEFAULT_AI_BASE_URL="http://127.0.0.1:11434/v1"
-else
-  DEFAULT_BASE_URL="http://host.docker.internal:19080/v1"
-  DEFAULT_DB_URL="postgres://postgres:secret@host.docker.internal:5433/bt_index?sslmode=disable"
-  DEFAULT_NATS_URL="nats://host.docker.internal:14222"
-  DEFAULT_AI_BASE_URL="http://host.docker.internal:11434/v1"
-fi
+PUBLIC_IP="${E2E_PUBLIC_IP:-120.79.83.185}"
+HTTP_PORT="${E2E_HTTP_PORT:-16000}"
+DB_PORT="${E2E_DB_PORT:-16001}"
+NATS_PORT="${E2E_NATS_PORT:-16002}"
+NATS_MON_PORT="${E2E_NATS_MON_PORT:-16003}"
+AI_PORT="${E2E_AI_PORT:-16004}"
+DHT_PORT="${E2E_DHT_PORT:-16010}"
+
+DEFAULT_BASE_URL="http://$PUBLIC_IP:$HTTP_PORT/v1"
+DEFAULT_DB_URL="postgres://postgres:secret@$PUBLIC_IP:$DB_PORT/bt_index?sslmode=disable"
+DEFAULT_NATS_URL="nats://$PUBLIC_IP:$NATS_PORT"
+DEFAULT_AI_BASE_URL="http://127.0.0.1:$AI_PORT/v1"
 
 BASE_URL="${E2E_BASE_URL:-$DEFAULT_BASE_URL}"
 ROOT_DIR="${E2E_ROOT_DIR:-/Users/munmunmiao/Documents/web/bt-system}"
 TESTDATA_DIR="$ROOT_DIR/testdata"
+TESTDATA_SOURCE="${E2E_TORRENT_SOURCE:-$ROOT_DIR/scripts/test.torrent}"
+SAMPLE_SINGLE="$TESTDATA_DIR/sample-single.torrent"
+SAMPLE_MULTI="$TESTDATA_DIR/sample-multi.torrent"
 E2E_DIR="$ROOT_DIR/e2e"
 REPORT_FILE="$E2E_DIR/E2E_REPORT.html"
 RESULTS_FILE="$E2E_DIR/results.json"
@@ -35,6 +39,12 @@ NATS_SUBJECT_VECTORIZE="torrent.vectorize"
 NATS_CONSUMER_INGEST="ingest-worker"
 NATS_CONSUMER_INDEX="indexer-worker"
 NATS_CONSUMER_VECTORIZE="ai-worker"
+WORKER_COUNT="${E2E_WORKER_COUNT:-3}"
+AGENT_ENABLED="${E2E_AGENT_ENABLED:-1}"
+AI_STUB_ENABLED="${E2E_AI_STUB_ENABLED:-1}"
+AGENT_DHT_ADDR="${E2E_AGENT_DHT_ADDR:-0.0.0.0:$DHT_PORT}"
+AGENT_PUBLIC_IP="${E2E_AGENT_PUBLIC_IP:-$PUBLIC_IP}"
+AGENT_HOST="${E2E_AGENT_HOST:-${BASE_URL%/v1}}"
 
 record() {
   local id="$1" name="$2" status="$3" branch="$4" expect="$5" actual="$6" detail="$7" request="$8" response="$9" db="${10}"
@@ -62,16 +72,33 @@ cleanup() {
   if [[ -n "${SERVER_PID:-}" ]]; then
     kill "$SERVER_PID" 2>/dev/null || true
   fi
-  if [[ -n "${WORKER_PID:-}" ]]; then
-    kill "$WORKER_PID" 2>/dev/null || true
+  if [[ -n "${WORKER_PIDS:-}" ]]; then
+    for pid in ${WORKER_PIDS}; do
+      kill "$pid" 2>/dev/null || true
+    done
+  fi
+  if [[ -n "${AGENT_PID:-}" ]]; then
+    kill "$AGENT_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${AI_STUB_PID:-}" ]]; then
+    kill "$AI_STUB_PID" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
 
 mkdir -p "$E2E_DIR"
+docker compose -f "$ROOT_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true
+docker compose -f "$ROOT_DIR/docker-compose.yml" up -d >/dev/null 2>&1
+for _ in {1..20}; do
+  if PGPASSWORD=secret psql "$DB_URL" -c "select 1" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 psql "$DB_URL" -f "$ROOT_DIR/migrations/001_init.sql" >/dev/null 2>&1 || true
 psql "$DB_URL" -f "$ROOT_DIR/migrations/005_align_a_md.sql" >/dev/null 2>&1 || true
-psql "$DB_URL" -c "TRUNCATE torrent_files, torrents, agents, agent_tasks, bootstrap_nodes RESTART IDENTITY CASCADE;" >/dev/null
+psql "$DB_URL" -f "$ROOT_DIR/migrations/006_add_comment_files_embeddings.sql" >/dev/null 2>&1 || true
+psql "$DB_URL" -c "TRUNCATE torrent_embeddings, torrent_files, torrents, agents, agent_tasks, bootstrap_nodes RESTART IDENTITY CASCADE;" >/dev/null
 echo "[]" > "$RESULTS_FILE"
 echo "" > "$BRANCHES_FILE"
 
@@ -87,6 +114,20 @@ get_scalar() {
 
 calc_infohash() {
   go run "$ROOT_DIR/scripts/infohash.go" "$1"
+}
+
+ensure_testdata() {
+  if [[ ! -f "$TESTDATA_SOURCE" ]]; then
+    echo "missing test torrent: $TESTDATA_SOURCE" >&2
+    exit 1
+  fi
+  mkdir -p "$TESTDATA_DIR"
+  go run "$ROOT_DIR/scripts/make_torrent" "$TESTDATA_SOURCE" "$SAMPLE_SINGLE" "sample-single"
+  rm -rf "$TESTDATA_DIR/_multi"
+  mkdir -p "$TESTDATA_DIR/_multi"
+  cp "$TESTDATA_SOURCE" "$TESTDATA_DIR/_multi/file-a.bin"
+  cp "$TESTDATA_SOURCE" "$TESTDATA_DIR/_multi/file-b.bin"
+  go run "$ROOT_DIR/scripts/make_torrent" "$TESTDATA_DIR/_multi" "$SAMPLE_MULTI" "sample-multi"
 }
 
 ensure_binary() {
@@ -105,22 +146,25 @@ start_services() {
   NATS_CONSUMER_INGEST="$NATS_CONSUMER_INGEST" \
   NATS_CONSUMER_INDEX="$NATS_CONSUMER_INDEX" \
   NATS_CONSUMER_VECTORIZE="$NATS_CONSUMER_VECTORIZE" \
-  AGENT_REGISTRATION_TOKEN="changeme" \
-  HTTP_ADDR=":19080" \
+  BT_AGENT_REGISTRATION_TOKEN="changeme" \
+  HTTP_ADDR=":$HTTP_PORT" \
   "$ROOT_DIR/bt-system" server > "$E2E_DIR/server.log" 2>&1 &
   SERVER_PID=$!
 
-  DATABASE_URL="$DB_URL" \
-  NATS_URL="$NATS_URL" \
-  NATS_STREAM="$NATS_STREAM" \
-  NATS_SUBJECT_INGEST="$NATS_SUBJECT_INGEST" \
-  NATS_SUBJECT_INDEX="$NATS_SUBJECT_INDEX" \
-  NATS_SUBJECT_VECTORIZE="$NATS_SUBJECT_VECTORIZE" \
-  NATS_CONSUMER_INGEST="$NATS_CONSUMER_INGEST" \
-  NATS_CONSUMER_INDEX="$NATS_CONSUMER_INDEX" \
-  NATS_CONSUMER_VECTORIZE="$NATS_CONSUMER_VECTORIZE" \
-  "$ROOT_DIR/bt-system" worker --mode all > "$E2E_DIR/worker.log" 2>&1 &
-  WORKER_PID=$!
+  WORKER_PIDS=""
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    DATABASE_URL="$DB_URL" \
+    NATS_URL="$NATS_URL" \
+    NATS_STREAM="$NATS_STREAM" \
+    NATS_SUBJECT_INGEST="$NATS_SUBJECT_INGEST" \
+    NATS_SUBJECT_INDEX="$NATS_SUBJECT_INDEX" \
+    NATS_SUBJECT_VECTORIZE="$NATS_SUBJECT_VECTORIZE" \
+    NATS_CONSUMER_INGEST="$NATS_CONSUMER_INGEST" \
+    NATS_CONSUMER_INDEX="$NATS_CONSUMER_INDEX" \
+    NATS_CONSUMER_VECTORIZE="$NATS_CONSUMER_VECTORIZE" \
+    "$ROOT_DIR/bt-system" worker --mode all > "$E2E_DIR/worker-$i.log" 2>&1 &
+    WORKER_PIDS="$WORKER_PIDS $!"
+  done
 
   for _ in {1..20}; do
     sleep 0.5
@@ -131,6 +175,21 @@ start_services() {
     fi
   done
   return 1
+}
+
+start_agent() {
+  if [[ "$AGENT_ENABLED" != "1" ]]; then
+    return 0
+  fi
+  "$ROOT_DIR/bt-system" agent \
+    --host "$AGENT_HOST" \
+    --key "changeme" \
+    --name "e2e-agent" \
+    --heartbeat 10s \
+    --dht-addr "$AGENT_DHT_ADDR" \
+    --public-ip "$AGENT_PUBLIC_IP" \
+    > "$E2E_DIR/agent.log" 2>&1 &
+  AGENT_PID=$!
 }
 
 curl_json() {
@@ -172,6 +231,19 @@ items=data.get("items") or []
 print(len(items))'
 }
 
+json_files_len() {
+  printf '%s' "$BODY" | python3 -c 'import json,sys
+raw=sys.stdin.read().strip()
+if not raw:
+    print(0); raise SystemExit(0)
+try:
+    data=json.loads(raw)
+except json.JSONDecodeError:
+    print(0); raise SystemExit(0)
+files=data.get("files") or []
+print(len(files))'
+}
+
 wait_for_status() {
   local infohash_hex="$1" expected="$2"
   for _ in {1..30}; do
@@ -186,6 +258,57 @@ wait_for_status() {
 }
 
 ensure_binary
+ensure_testdata
+
+if [[ "$AI_STUB_ENABLED" == "1" ]]; then
+  python3 - <<'PY' "$AI_PORT" "$AI_DIM" "$E2E_DIR/ai-stub.log" &
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port = int(sys.argv[1])
+dim = int(sys.argv[2])
+log_path = sys.argv[3]
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path.rstrip('/') != '/v1/embeddings':
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get('content-length', '0'))
+        if length:
+            self.rfile.read(length)
+        embedding = [0.01] * dim
+        body = {
+            "object": "list",
+            "data": [
+                {"object": "embedding", "index": 0, "embedding": embedding}
+            ],
+            "model": "e2e-stub"
+        }
+        payload = json.dumps(body).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, fmt, *args):
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(fmt % args + "\n")
+
+server = HTTPServer(('0.0.0.0', port), Handler)
+server.serve_forever()
+PY
+  AI_STUB_PID=$!
+  for _ in {1..20}; do
+    if curl -s -o /dev/null -X POST "http://127.0.0.1:$AI_PORT/v1/embeddings" -H "Content-Type: application/json" -d '{"model":"e2e","input":"ping"}'; then
+      break
+    fi
+    sleep 0.5
+  done
+fi
 
 set_setting "search.enabled_methods" ""
 set_setting "search.default_mode" "fts"
@@ -206,6 +329,7 @@ if [[ $? -ne 0 ]]; then
 else
   record "TC-000" "start services" "PASS" "boot" "server ready" "ok" "server/worker started" "" "" ""
 fi
+
 
 # Branch A: search disabled
 curl_json POST "$BASE_URL/search" -H "Content-Type: application/json" -d '{"query":"test"}'
@@ -240,7 +364,7 @@ fi
 META_JSON='{"description":"sample torrent"}'
 
 # File upload path (FTS branch)
-curl_json POST "$BASE_URL/admin/torrents" -F "torrent=@$TESTDATA_DIR/sample-single.torrent" -F "meta=$META_JSON"
+curl_json POST "$BASE_URL/admin/torrents" -F "torrent=@$SAMPLE_SINGLE" -F "meta=$META_JSON"
 SINGLE_ID=""
 SINGLE_INFOHASH=""
 SINGLE_NAME=""
@@ -265,7 +389,23 @@ if [[ -n "$SINGLE_INFOHASH" ]]; then
   fi
 fi
 
-curl_json POST "$BASE_URL/admin/torrents" -F "torrent=@$TESTDATA_DIR/sample-single.torrent" -F "meta=$META_JSON"
+if [[ -n "$SINGLE_ID" ]]; then
+  curl_json GET "$BASE_URL/torrents/$SINGLE_ID"
+  if [[ "$HTTP_CODE" == "200" ]]; then
+    DETAIL_DESC=$(json_field description)
+    DETAIL_FILES_LEN=$(json_files_len)
+    DETAIL_FILE_COUNT=$(json_field file_count)
+    if [[ "$DETAIL_DESC" == "sample torrent" && "$DETAIL_FILES_LEN" == "$DETAIL_FILE_COUNT" ]]; then
+      record "TC-015" "Torrent detail" "PASS" "detail" "desc+files" "ok" "detail ok" "GET /torrents/$SINGLE_ID" "$BODY" "files=$DETAIL_FILES_LEN"
+    else
+      record "TC-015" "Torrent detail" "FAIL" "detail" "desc+files" "desc=$DETAIL_DESC files=$DETAIL_FILES_LEN" "detail mismatch" "GET /torrents/$SINGLE_ID" "$BODY" "files=$DETAIL_FILES_LEN"
+    fi
+  else
+    record "TC-015" "Torrent detail" "FAIL" "detail" "200" "$HTTP_CODE" "$BODY" "GET /torrents/$SINGLE_ID" "$BODY" ""
+  fi
+fi
+
+curl_json POST "$BASE_URL/admin/torrents" -F "torrent=@$SAMPLE_SINGLE" -F "meta=$META_JSON"
 if [[ "$HTTP_CODE" == "200" ]]; then
   DUP_ID=$(json_field id)
   if [[ -n "$SINGLE_ID" && "$DUP_ID" == "$SINGLE_ID" ]]; then
@@ -289,8 +429,17 @@ if [[ -n "$SINGLE_NAME" ]]; then
   fi
 fi
 
+# Vector search fallback when AI disabled
+curl_json POST "$BASE_URL/search" -H "Content-Type: application/json" -d '{"query":"sample","mode":"vector"}'
+if [[ "$HTTP_CODE" == "200" ]]; then
+  record "TC-004" "Vector mode fallback" "PASS" "vector requested fallback" "200" "200" "vector fallback ok" '{"query":"sample","mode":"vector"}' "$BODY" ""
+  record_branch "vector 模式在 AI 关闭时回退至 fts"
+else
+  record "TC-004" "Vector mode fallback" "FAIL" "vector requested fallback" "200" "$HTTP_CODE" "$BODY" '{"query":"sample","mode":"vector"}' "$BODY" ""
+fi
+
 # Magnet import path using sample-multi infohash
-MULTI_HASH=$(calc_infohash "$TESTDATA_DIR/sample-multi.torrent")
+MULTI_HASH=$(calc_infohash "$SAMPLE_MULTI")
 MAGNET="magnet:?xt=urn:btih:$MULTI_HASH"
 curl_json POST "$BASE_URL/admin/magnets" -H "Content-Type: application/json" -d "{\"magnet\":\"$MAGNET\"}"
 if [[ "$HTTP_CODE" == "200" ]]; then
@@ -307,11 +456,28 @@ else
   record "TC-014" "Import invalid magnet" "FAIL" "magnet validation" "400" "$HTTP_CODE" "$BODY" '{"magnet":"not-a-magnet"}' "$BODY" ""
 fi
 
-PENDING_TASKS=$(get_scalar "SELECT count(*) FROM agent_tasks WHERE payload->>'infohash' = '$MULTI_HASH' AND status = 'pending';")
+PENDING_TASKS=0
+for _ in {1..20}; do
+  PENDING_TASKS=$(get_scalar "SELECT count(*) FROM agent_tasks WHERE payload->>'infohash' = '$MULTI_HASH' AND status = 'pending';")
+  if [[ "${PENDING_TASKS:-0}" -gt 0 ]]; then
+    break
+  fi
+  sleep 1
+done
 if [[ "${PENDING_TASKS:-0}" -gt 0 ]]; then
   record "TC-021" "Task created" "PASS" "agent_tasks" ">0" "$PENDING_TASKS" "pending task created" "" "" "pending_tasks=$PENDING_TASKS"
 else
   record "TC-021" "Task created" "FAIL" "agent_tasks" ">0" "$PENDING_TASKS" "no pending task" "" "" "pending_tasks=$PENDING_TASKS"
+fi
+
+start_agent
+if [[ "$AGENT_ENABLED" == "1" ]]; then
+  sleep 2
+  if lsof -nP -iUDP:"$DHT_PORT" >/dev/null 2>&1; then
+    record "TC-006" "DHT sniffer listen" "PASS" "dht" "udp listen" "ok" "agent dht listening" "" "" ""
+  else
+    record "TC-006" "DHT sniffer listen" "FAIL" "dht" "udp listen" "missing" "dht port not open" "" "" ""
+  fi
 fi
 
 # Agent register
@@ -374,16 +540,8 @@ PY
   set_setting "search.default_mode" "hybrid"
   record_branch "AI 开启 + 向量化开关已打开（ollama base_url）"
 
-  curl_json POST "$BASE_URL/search" -H "Content-Type: application/json" -d '{"query":"single","mode":"vector"}'
-  if [[ "$HTTP_CODE" == "200" ]]; then
-    record "TC-004" "Vector mode fallback" "PASS" "vector requested fallback" "200" "200" "vector requested (before embedding) fallback ok" '{"query":"single","mode":"vector"}' "$BODY" ""
-    record_branch "vector 模式回退至 fts"
-  else
-    record "TC-004" "Vector mode fallback" "FAIL" "vector requested fallback" "200" "$HTTP_CODE" "$BODY" '{"query":"single","mode":"vector"}' "$BODY" ""
-  fi
-
   # Simulate metadata fetch (NAT + DHT -> agent -> metadata)
-  RAW_FILE=$(base64 < "$TESTDATA_DIR/sample-multi.torrent" | tr -d '\n')
+  RAW_FILE=$(base64 < "$SAMPLE_MULTI" | tr -d '\n')
   curl_json POST "$BASE_URL/agent/metadata" -H "Content-Type: application/json" -H "X-Agent-Session: $SESSION_KEY" -d "{\"infohash\":\"$MULTI_HASH\",\"raw_file\":\"$RAW_FILE\"}"
   if [[ "$HTTP_CODE" == "200" ]]; then
     record "TC-033" "Agent metadata upload" "PASS" "metadata" "200" "200" "raw_file uploaded" "{\"infohash\":\"$MULTI_HASH\",\"raw_file\":\"$(printf '%s' "$RAW_FILE")\"}" "$BODY" ""
@@ -397,6 +555,15 @@ PY
     record "TC-034" "Index magnet torrent" "FAIL" "indexer" "status ready" "timeout" "not ready" "" "" "status!=ready"
   fi
 
+  FILE_QUERY="file-a.bin"
+  curl_json POST "$BASE_URL/search" -H "Content-Type: application/json" -d "{\"query\":\"$FILE_QUERY\",\"mode\":\"fts\"}"
+  ITEMS_LEN=$(json_items_len)
+  if [[ "$HTTP_CODE" == "200" && "$ITEMS_LEN" -gt 0 ]]; then
+    record "TC-036" "FTS file search" "PASS" "fts files" "items>0" "items=$ITEMS_LEN" "query=$FILE_QUERY" "{\"query\":\"$FILE_QUERY\",\"mode\":\"fts\"}" "$BODY" ""
+  else
+    record "TC-036" "FTS file search" "FAIL" "fts files" "items>0" "code=$HTTP_CODE items=$ITEMS_LEN" "$BODY" "{\"query\":\"$FILE_QUERY\",\"mode\":\"fts\"}" "$BODY" ""
+  fi
+
   FILES_COUNT=$(get_scalar "SELECT count(*) FROM torrent_files tf JOIN torrents t ON tf.torrent_id = t.id WHERE t.infohash = decode('$MULTI_HASH','hex');")
   if [[ "${FILES_COUNT:-0}" -gt 0 ]]; then
     record "TC-035" "Files indexed" "PASS" "torrent_files" ">0" "$FILES_COUNT" "files persisted" "" "" "files=$FILES_COUNT"
@@ -405,15 +572,15 @@ PY
   fi
 
   # Vector search branch
-  for _ in {1..20}; do
-    EMBEDDING_READY=$(get_scalar "SELECT count(*) FROM torrents WHERE infohash = decode('$MULTI_HASH','hex') AND embedding IS NOT NULL;")
+  for _ in {1..40}; do
+    EMBEDDING_READY=$(get_scalar "SELECT count(*) FROM torrent_embeddings te JOIN torrents t ON te.torrent_id = t.id WHERE t.infohash = decode('$MULTI_HASH','hex');")
     if [[ "${EMBEDDING_READY:-0}" -gt 0 ]]; then
       break
     fi
     sleep 1
   done
   if [[ "${EMBEDDING_READY:-0}" -gt 0 ]]; then
-    QUERY_VECTOR="sample"
+    QUERY_VECTOR="file-a"
     curl_json POST "$BASE_URL/search" -H "Content-Type: application/json" -d "{\"query\":\"$QUERY_VECTOR\",\"mode\":\"vector\"}"
     ITEMS_LEN=$(json_items_len)
     if [[ "$HTTP_CODE" == "200" ]]; then
@@ -430,7 +597,7 @@ PY
       record "TC-041" "Hybrid search" "FAIL" "hybrid" "200" "code=$HTTP_CODE" "$BODY" "{\"query\":\"$QUERY_VECTOR\",\"mode\":\"hybrid\"}" "$BODY" "embedding_ready=$EMBEDDING_READY"
     fi
   else
-    LAST_ERR=$(rg -n "vector|embedding|openai" "$E2E_DIR/worker.log" | tail -n 1 | sed 's/|/ /g')
+    LAST_ERR=$(rg -n "vector|embedding|openai" "$E2E_DIR/worker-1.log" | tail -n 1 | sed 's/|/ /g')
     record "TC-040" "Vector search" "FAIL" "vector" "embedding ready" "not ready" "${LAST_ERR:-embedding not generated}" "" "" "embedding_ready=$EMBEDDING_READY"
   fi
 

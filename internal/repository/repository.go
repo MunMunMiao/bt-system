@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -23,14 +25,18 @@ func New(db *bun.DB) *Repository {
 }
 
 func (r *Repository) UpsertTorrent(ctx context.Context, torrent *model.Torrent) (*model.Torrent, error) {
-	_, err := r.db.NewInsert().Model(torrent).
+	res, err := r.db.NewInsert().Model(torrent).
 		On("CONFLICT (infohash) DO NOTHING").
 		Returning("*").
 		Exec(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if torrent.ID != uuid.Nil {
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if rows > 0 {
 		return torrent, nil
 	}
 	var existing model.Torrent
@@ -49,6 +55,7 @@ func (r *Repository) EnsureTorrentPending(ctx context.Context, infohash []byte, 
 		InfoHash:    infohash,
 		Name:        name,
 		Description: description,
+		Files:       []model.FileMeta{},
 		TotalSize:   0,
 		FileCount:   0,
 		Status:      "pending",
@@ -112,6 +119,23 @@ func (r *Repository) UpdateTorrentStats(ctx context.Context, id uuid.UUID, name 
 	return err
 }
 
+func (r *Repository) UpdateTorrentMeta(ctx context.Context, id uuid.UUID, name string, totalSize int64, fileCount int, status string, comment *string, files []model.FileMeta) error {
+	if files == nil {
+		files = []model.FileMeta{}
+	}
+	_, err := r.db.NewUpdate().Model((*model.Torrent)(nil)).
+		Set("name = ?", name).
+		Set("total_size = ?", totalSize).
+		Set("file_count = ?", fileCount).
+		Set("status = ?", status).
+		Set("comment = ?", comment).
+		Set("files = ?", files).
+		Set("updated_at = ?", time.Now()).
+		Where("id = ?", id).
+		Exec(ctx)
+	return err
+}
+
 func (r *Repository) UpdateTorrentStatus(ctx context.Context, id uuid.UUID, status string) error {
 	_, err := r.db.NewUpdate().Model((*model.Torrent)(nil)).
 		Set("status = ?", status).
@@ -131,11 +155,17 @@ func (r *Repository) UpdateTorrentEmbedding(ctx context.Context, id uuid.UUID, e
 }
 
 func (r *Repository) GetEmbeddingDimension(ctx context.Context) (int, error) {
+	return r.getVectorDimension(ctx, "torrents", "embedding")
+}
+
+func (r *Repository) getVectorDimension(ctx context.Context, table string, column string) (int, error) {
 	var typ string
-	err := r.db.NewRaw(
-		"SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'torrents'::regclass AND attname = 'embedding' AND attnum > 0",
-	).Scan(ctx, &typ)
-	if err != nil {
+	query := fmt.Sprintf(
+		"SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '%s'::regclass AND attname = '%s' AND attnum > 0",
+		table,
+		column,
+	)
+	if err := r.db.NewRaw(query).Scan(ctx, &typ); err != nil {
 		return 0, err
 	}
 	typ = strings.TrimSpace(typ)
@@ -163,23 +193,42 @@ func (r *Repository) EnsureEmbeddingDimension(ctx context.Context, dim int) (boo
 	if dim <= 0 {
 		return false, nil
 	}
-	current, err := r.GetEmbeddingDimension(ctx)
+	updated := false
+	changed, err := r.ensureVectorColumnDimension(ctx, "torrents", "embedding", "torrents_embedding_idx", dim)
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		updated = true
+	}
+	changed, err = r.ensureVectorColumnDimension(ctx, "torrent_embeddings", "embedding", "torrent_embeddings_embedding_idx", dim)
+	if err != nil {
+		return updated, err
+	}
+	if changed {
+		updated = true
+	}
+	return updated, nil
+}
+
+func (r *Repository) ensureVectorColumnDimension(ctx context.Context, table string, column string, indexName string, dim int) (bool, error) {
+	current, err := r.getVectorDimension(ctx, table, column)
 	if err != nil {
 		return false, err
 	}
 	if current == dim {
 		return false, nil
 	}
-	if _, err := r.db.ExecContext(ctx, "DROP INDEX IF EXISTS torrents_embedding_idx"); err != nil {
+	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %s", indexName)); err != nil {
 		return false, err
 	}
-	if _, err := r.db.ExecContext(ctx, "UPDATE torrents SET embedding = NULL"); err != nil {
+	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET %s = NULL", table, column)); err != nil {
 		return false, err
 	}
-	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE torrents ALTER COLUMN embedding TYPE vector(%d)", dim)); err != nil {
+	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE vector(%d)", table, column, dim)); err != nil {
 		return false, err
 	}
-	if _, err := r.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS torrents_embedding_idx ON torrents USING hnsw (embedding vector_cosine_ops)"); err != nil {
+	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s USING hnsw (%s vector_cosine_ops)", indexName, table, column)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -194,6 +243,19 @@ func (r *Repository) ReplaceFiles(ctx context.Context, torrentID uuid.UUID, file
 			return nil
 		}
 		_, err := tx.NewInsert().Model(&files).Exec(ctx)
+		return err
+	})
+}
+
+func (r *Repository) ReplaceTorrentEmbeddings(ctx context.Context, torrentID uuid.UUID, embeddings []model.TorrentEmbedding) error {
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewDelete().Model((*model.TorrentEmbedding)(nil)).Where("torrent_id = ?", torrentID).Exec(ctx); err != nil {
+			return err
+		}
+		if len(embeddings) == 0 {
+			return nil
+		}
+		_, err := tx.NewInsert().Model(&embeddings).Exec(ctx)
 		return err
 	})
 }
@@ -223,7 +285,7 @@ func (r *Repository) SearchTorrentsFTS(ctx context.Context, params SearchParams)
 	if params.Query == "" {
 		return torrents, nil
 	}
-	q = q.Where("(to_tsvector('simple', translate(name, '._-/', '    ') || ' ' || translate(coalesce(description,''), '._-/', '    ')) @@ plainto_tsquery('simple', ?) OR name % ?)", params.Query, params.Query)
+	q = q.Where("(to_tsvector('simple', translate(name, '._-/', '    ') || ' ' || translate(coalesce(description,''), '._-/', '    ') || ' ' || translate(coalesce(comment,''), '._-/', '    ')) || jsonb_to_tsvector('simple', coalesce(files, '[]'::jsonb), '[\"string\"]') @@ plainto_tsquery('simple', ?) OR name % ?)", params.Query, params.Query)
 	pageSize, offset := paginate(params.Page, params.PageSize)
 	q = q.Order("created_at DESC").Limit(pageSize).Offset(offset)
 	if err := q.Scan(ctx); err != nil {
@@ -238,16 +300,32 @@ func (r *Repository) SearchTorrentsVector(ctx context.Context, params SearchPara
 		return results, nil
 	}
 	pageSize, offset := paginate(params.Page, params.PageSize)
-	q := r.db.NewSelect().Model(&results).
-		ColumnExpr("torrents.*").
-		ColumnExpr("1 - (torrents.embedding <=> ?) AS similarity", embedding).
-		TableExpr("torrents").
-		Where("torrents.status = ?", "ready").
-		Where("torrents.embedding IS NOT NULL").
-		Where("1 - (torrents.embedding <=> ?) >= ?", embedding, minSimilarity).
-		OrderExpr("similarity DESC").
-		Limit(pageSize).Offset(offset)
-	if err := q.Scan(ctx); err != nil {
+	candidateLimit := pageSize * 20
+	if candidateLimit < 50 {
+		candidateLimit = 50
+	}
+	if minSimilarity < 0 {
+		minSimilarity = 0
+	}
+	query := `
+		SELECT t.*, agg.similarity
+		FROM (
+			SELECT torrent_id, MAX(similarity) AS similarity
+			FROM (
+				SELECT torrent_id, 1 - (embedding <=> ?) AS similarity
+				FROM torrent_embeddings
+				WHERE embedding IS NOT NULL
+				ORDER BY embedding <=> ?
+				LIMIT ?
+			) ranked
+			GROUP BY torrent_id
+		) agg
+		JOIN torrents t ON t.id = agg.torrent_id
+		WHERE t.status = ? AND agg.similarity >= ?
+		ORDER BY agg.similarity DESC
+		LIMIT ? OFFSET ?
+	`
+	if err := r.db.NewRaw(query, embedding, embedding, candidateLimit, "ready", minSimilarity, pageSize, offset).Scan(ctx, &results); err != nil {
 		return nil, err
 	}
 	return results, nil
@@ -370,6 +448,68 @@ func (r *Repository) CreateAgentTask(ctx context.Context, task *model.AgentTask)
 	return err
 }
 
+func (r *Repository) EnsureMetadataTask(ctx context.Context, infohashHex string, trackers []string) (bool, error) {
+	infohashHex = strings.ToLower(strings.TrimSpace(infohashHex))
+	if infohashHex == "" {
+		return false, errors.New("infohash is required")
+	}
+	payloadData := map[string]any{"infohash": infohashHex}
+	if len(trackers) > 0 {
+		payloadData["trackers"] = trackers
+	}
+	payload, err := json.Marshal(payloadData)
+	if err != nil {
+		return false, err
+	}
+	created := false
+	err = r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(?))", infohashHex); err != nil {
+			return err
+		}
+		count, err := tx.NewSelect().Model((*model.AgentTask)(nil)).
+			Where("type = ?", "fetch_metadata").
+			Where("status IN ('pending','processing')").
+			Where("payload ->> 'infohash' = ?", infohashHex).
+			Count(ctx)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			if len(trackers) > 0 {
+				patch, err := json.Marshal(map[string]any{"trackers": trackers})
+				if err != nil {
+					return err
+				}
+				_, err = tx.NewUpdate().Model((*model.AgentTask)(nil)).
+					Set("payload = payload || ?::jsonb", string(patch)).
+					Where("type = ?", "fetch_metadata").
+					Where("status IN ('pending','processing')").
+					Where("payload ->> 'infohash' = ?", infohashHex).
+					Exec(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		task := &model.AgentTask{
+			Type:      "fetch_metadata",
+			Payload:   payload,
+			Status:    "pending",
+			CreatedAt: time.Now(),
+		}
+		if _, err := tx.NewInsert().Model(task).Exec(ctx); err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return created, nil
+}
+
 func (r *Repository) HasPendingMetadataTask(ctx context.Context, infohashHex string) (bool, error) {
 	count, err := r.db.NewSelect().Model((*model.AgentTask)(nil)).
 		Where("type = ?", "fetch_metadata").
@@ -430,6 +570,28 @@ func (r *Repository) CompleteAgentTask(ctx context.Context, id uuid.UUID) error 
 	return err
 }
 
+func (r *Repository) CompleteAgentTaskForAgent(ctx context.Context, agentID uuid.UUID, id uuid.UUID) error {
+	now := time.Now()
+	res, err := r.db.NewUpdate().Model((*model.AgentTask)(nil)).
+		Set("status = ?", "completed").
+		Set("completed_at = ?", now).
+		Set("error_message = NULL").
+		Where("id = ?", id).
+		Where("agent_id = ?", agentID).
+		Exec(ctx)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 func (r *Repository) FailAgentTask(ctx context.Context, id uuid.UUID, msg string) error {
 	now := time.Now()
 	_, err := r.db.NewUpdate().Model((*model.AgentTask)(nil)).
@@ -439,6 +601,28 @@ func (r *Repository) FailAgentTask(ctx context.Context, id uuid.UUID, msg string
 		Where("id = ?", id).
 		Exec(ctx)
 	return err
+}
+
+func (r *Repository) FailAgentTaskForAgent(ctx context.Context, agentID uuid.UUID, id uuid.UUID, msg string) error {
+	now := time.Now()
+	res, err := r.db.NewUpdate().Model((*model.AgentTask)(nil)).
+		Set("status = ?", "failed").
+		Set("completed_at = ?", now).
+		Set("error_message = ?", msg).
+		Where("id = ?", id).
+		Where("agent_id = ?", agentID).
+		Exec(ctx)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (r *Repository) ResetStaleTasks(ctx context.Context, staleAfter time.Duration) (int64, error) {

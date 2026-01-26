@@ -3,6 +3,8 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -16,8 +18,12 @@ type Queue struct {
 	SubjectVectorize string
 }
 
-func New(url, stream, subjectIngest, subjectIndex, subjectVectorize string) (*Queue, error) {
-	nc, err := nats.Connect(url)
+func New(url string) (*Queue, error) {
+	nc, err := nats.Connect(
+		url,
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(2*time.Second),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +32,14 @@ func New(url, stream, subjectIngest, subjectIndex, subjectVectorize string) (*Qu
 		nc.Close()
 		return nil, err
 	}
-	return &Queue{Conn: nc, JS: js, Stream: stream, SubjectIngest: subjectIngest, SubjectIndex: subjectIndex, SubjectVectorize: subjectVectorize}, nil
+	return &Queue{
+		Conn:             nc,
+		JS:               js,
+		Stream:           DefaultStream,
+		SubjectIngest:    DefaultSubjectIngest,
+		SubjectIndex:     DefaultSubjectIndex,
+		SubjectVectorize: DefaultSubjectVectorize,
+	}, nil
 }
 
 func (q *Queue) Close() {
@@ -39,6 +52,9 @@ func (q *Queue) EnsureStream(ctx context.Context) error {
 	_, err := q.JS.StreamInfo(q.Stream)
 	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, nats.ErrStreamNotFound) {
+		return err
 	}
 	subjects := []string{}
 	if q.SubjectIngest != "" {

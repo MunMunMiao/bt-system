@@ -43,7 +43,7 @@ func TestRepository_SearchFTSAndVector(t *testing.T) {
 		TotalSize: 123,
 		FileCount: 1,
 		Status:    "ready",
-		Embedding: makeVector(0, 1536),
+		Files:     []model.FileMeta{},
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -54,7 +54,7 @@ func TestRepository_SearchFTSAndVector(t *testing.T) {
 		TotalSize: 456,
 		FileCount: 2,
 		Status:    "ready",
-		Embedding: makeVector(1, 1536),
+		Files:     []model.FileMeta{},
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -63,6 +63,32 @@ func TestRepository_SearchFTSAndVector(t *testing.T) {
 	}
 	if _, err := repo.UpsertTorrent(ctx, &t2); err != nil {
 		t.Fatalf("insert t2: %v", err)
+	}
+	if err := repo.ReplaceTorrentEmbeddings(ctx, t1.ID, []model.TorrentEmbedding{
+		{
+			TorrentID:  t1.ID,
+			ChunkIndex: 0,
+			ChunkHash:  "chunk-1",
+			ChunkText:  "vector t1",
+			Embedding:  makeVector(0, 1536),
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+	}); err != nil {
+		t.Fatalf("insert t1 embedding: %v", err)
+	}
+	if err := repo.ReplaceTorrentEmbeddings(ctx, t2.ID, []model.TorrentEmbedding{
+		{
+			TorrentID:  t2.ID,
+			ChunkIndex: 0,
+			ChunkHash:  "chunk-2",
+			ChunkText:  "vector t2",
+			Embedding:  makeVector(1, 1536),
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+	}); err != nil {
+		t.Fatalf("insert t2 embedding: %v", err)
 	}
 
 	fts, err := repo.SearchTorrentsFTS(ctx, SearchParams{Query: "S01E01", Page: 1, PageSize: 10})
@@ -90,6 +116,7 @@ func applyMigrations(ctx context.Context, conn *bun.DB) error {
 	files := []string{
 		filepath.Join(base, "migrations", "001_init.sql"),
 		filepath.Join(base, "migrations", "005_align_a_md.sql"),
+		filepath.Join(base, "migrations", "006_add_comment_files_embeddings.sql"),
 	}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -106,6 +133,7 @@ func applyMigrations(ctx context.Context, conn *bun.DB) error {
 func resetData(ctx context.Context, conn *bun.DB) error {
 	_, err := conn.ExecContext(ctx, `
 TRUNCATE TABLE torrent_files RESTART IDENTITY CASCADE;
+TRUNCATE TABLE torrent_embeddings RESTART IDENTITY CASCADE;
 TRUNCATE TABLE torrents RESTART IDENTITY CASCADE;
 `)
 	return err

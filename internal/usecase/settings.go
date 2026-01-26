@@ -18,6 +18,10 @@ type Settings struct {
 	AIBaseURL            string
 	AIModel              string
 	AIDimension          int
+	AISearchProvider     string
+	AISearchAPIKey       string
+	AISearchBaseURL      string
+	AISearchModel        string
 }
 
 func LoadSettings(ctx context.Context, repo *repository.Repository) (Settings, error) {
@@ -29,6 +33,8 @@ func LoadSettings(ctx context.Context, repo *repository.Repository) (Settings, e
 		AIBaseURL:            "https://api.openai.com/v1",
 		AIModel:              "text-embedding-3-small",
 		AIDimension:          1536,
+		AISearchProvider:     "openai",
+		AISearchBaseURL:      "https://api.openai.com/v1",
 	}
 	if repo == nil {
 		return settings, nil
@@ -43,6 +49,10 @@ func LoadSettings(ctx context.Context, repo *repository.Repository) (Settings, e
 		"ai.model",
 		"ai.embedding_model",
 		"ai.dimension",
+		"ai.search_provider",
+		"ai.search_base_url",
+		"ai.search_api_key",
+		"ai.search_model",
 	}
 	rows, err := repo.ListSettings(ctx, keys)
 	if err != nil {
@@ -95,6 +105,25 @@ func LoadSettings(ctx context.Context, repo *repository.Repository) (Settings, e
 	}
 	if settings.AIAPIKey == "" {
 		settings.AIAPIKey = os.Getenv("OPENAI_API_KEY")
+	}
+	if raw := strings.TrimSpace(values["ai.search_provider"]); raw != "" {
+		settings.AISearchProvider = strings.ToLower(raw)
+	} else {
+		settings.AISearchProvider = settings.AIProvider
+	}
+	if raw := strings.TrimSpace(values["ai.search_base_url"]); raw != "" {
+		settings.AISearchBaseURL = raw
+	} else {
+		settings.AISearchBaseURL = settings.AIBaseURL
+	}
+	if raw := strings.TrimSpace(values["ai.search_model"]); raw != "" {
+		settings.AISearchModel = raw
+	}
+	if raw := strings.TrimSpace(values["ai.search_api_key"]); raw != "" {
+		settings.AISearchAPIKey = raw
+	}
+	if settings.AISearchAPIKey == "" {
+		settings.AISearchAPIKey = settings.AIAPIKey
 	}
 	return settings, nil
 }

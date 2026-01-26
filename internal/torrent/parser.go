@@ -20,6 +20,7 @@ type Meta struct {
 	Files       []File
 	TotalSize   int64
 	Private     bool
+	Comment     *string
 }
 
 func Parse(data []byte) (*Meta, error) {
@@ -39,6 +40,10 @@ func Parse(data []byte) (*Meta, error) {
 	}
 	if info.Private != nil {
 		meta.Private = *info.Private
+	}
+	if strings.TrimSpace(mi.Comment) != "" {
+		comment := strings.TrimSpace(mi.Comment)
+		meta.Comment = &comment
 	}
 	files := info.UpvertedFiles()
 	if len(files) == 0 {

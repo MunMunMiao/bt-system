@@ -7,4 +7,4 @@ e2e
 testdata
 data-test
 *.log
-bt-system
+/bt-system

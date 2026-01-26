@@ -1,10 +1,11 @@
 package queue
 
 type IngestTask struct {
-	Type        string `json:"type"`
-	InfoHash    string `json:"infohash"`
-	Source      string `json:"source,omitempty"`
-	RequestedAt string `json:"requested_at,omitempty"`
+	Type        string   `json:"type"`
+	InfoHash    string   `json:"infohash"`
+	Trackers    []string `json:"trackers,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	RequestedAt string   `json:"requested_at,omitempty"`
 }
 
 type IndexTask struct {
